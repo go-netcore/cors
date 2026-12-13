@@ -416,6 +416,33 @@ func TestServiceDeduplicatesVaryAndRejectsWildcardCredentials(t *testing.T) {
 	})
 }
 
+func TestAppendVaryPreservesWildcard(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		existing []string
+		names    []string
+	}{
+		{name: "wildcard only", existing: []string{"*"}, names: []string{header.Origin}},
+		{name: "wildcard among values", existing: []string{"Accept, *"}, names: []string{header.Origin}},
+		{name: "multiple header values", existing: []string{"Accept", "*"}, names: []string{header.Origin}},
+		{name: "append wildcard", existing: []string{"Accept"}, names: []string{header.Origin, "*"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			h := header.NewDefaultHeader()
+			for _, value := range test.existing {
+				h.Add(header.Vary, value)
+			}
+			appendVary(h, test.names...)
+			if got := h.Get(header.Vary); got != "*" {
+				t.Fatalf("Vary = %q, want *", got)
+			}
+			if values := h.Values(header.Vary); len(values) != 1 {
+				t.Fatalf("Vary values = %#v, want one value", values)
+			}
+		})
+	}
+}
+
 func TestResultPreflightMaxAgeAndSnapshots(t *testing.T) {
 	result := &Result{_allowedMethods: []string{"POST"}, _allowedHeaders: []string{"X-Token"}}
 	result.PreflightMaxAge().Set(0)
@@ -562,6 +589,46 @@ func TestMiddlewareDeniedPreflightStillCompletesWithoutCorsPermission(t *testing
 	}
 }
 
+func TestMiddlewarePreflightWithoutPolicyFailsClosed(t *testing.T) {
+	options := newTestOptions(t)
+	middleware, logger := newTestMiddleware(t, options, "")
+	ctx := newPreflightContext("https://app.example", "POST", "X-Token")
+
+	nextCalled := false
+	middleware.InvokeAsync(ctx, func(http.IHttpContext) threading.Task {
+		nextCalled = true
+		return threading.CompletedTask()
+	}).Wait()
+	if nextCalled {
+		t.Fatal("preflight without a policy must not invoke next")
+	}
+	if logger.warningCount() == 0 {
+		t.Fatal("missing policy must be logged")
+	}
+	assertDeniedPreflight(t, ctx)
+}
+
+func TestMiddlewarePreflightWithMissingNamedPolicyFailsClosed(t *testing.T) {
+	options := newTestOptions(t)
+	options.AddDefaultPolicy(func(builder *PolicyBuilder) { configureExplicitPolicy(builder) })
+	middleware, logger := newTestMiddleware(t, options, "")
+	ctx := newPreflightContext("https://app.example", "POST", "X-Token")
+	ctx.endpoint = newCorsEndpoint("missing", false)
+
+	nextCalled := false
+	middleware.InvokeAsync(ctx, func(http.IHttpContext) threading.Task {
+		nextCalled = true
+		return threading.CompletedTask()
+	}).Wait()
+	if nextCalled {
+		t.Fatal("preflight with a missing named policy must not invoke next")
+	}
+	if !logger.hasWarningContaining("missing") {
+		t.Fatal("missing named policy must be logged with its name")
+	}
+	assertDeniedPreflight(t, ctx)
+}
+
 func TestMiddlewareUsesEndpointPolicyMetadata(t *testing.T) {
 	options := newTestOptions(t)
 	options.AddDefaultPolicy(func(builder *PolicyBuilder) {
@@ -572,7 +639,7 @@ func TestMiddlewareUsesEndpointPolicyMetadata(t *testing.T) {
 	})
 	middleware, _ := newTestMiddleware(t, options, "")
 	ctx := newTestRoutingContext(methods.GET).withHeader(header.Origin, "https://named.example")
-	ctx.endpoint = newCorsEndpoint("named")
+	ctx.endpoint = newCorsEndpoint("named", false)
 
 	nextCalled := false
 	middleware.InvokeAsync(ctx, func(http.IHttpContext) threading.Task {
@@ -588,13 +655,172 @@ func TestMiddlewareUsesEndpointPolicyMetadata(t *testing.T) {
 	}
 }
 
-func TestMiddlewareEmptyEndpointPolicySkipsOrShortCircuitsPreflight(t *testing.T) {
+func TestMiddlewarePreflightResolvesPolicyFromRequestedMethodEndpoint(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		lookup bool
+	}{
+		{name: "lookup", lookup: true},
+		{name: "snapshot"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			options := newTestOptions(t)
+			options.AddDefaultPolicy(func(builder *PolicyBuilder) {
+				builder.WithOrigins("https://default.example").WithMethods("GET").WithHeaders("X-Token")
+			})
+			options.AddPolicyByBuilder("ExampleUi", func(builder *PolicyBuilder) {
+				builder.WithOrigins("https://named.example").WithMethods("POST").WithHeaders("X-Token")
+			})
+			options.AddPolicyByBuilder("CurrentPolicy", func(builder *PolicyBuilder) {
+				builder.WithOrigins("https://current.example").WithMethods("POST").WithHeaders("X-Token")
+			})
+			middleware, _ := newTestMiddleware(t, options, "")
+
+			source := newTestEndpointDataSource()
+			source.add(methods.POST, "/example/User/Login", newCorsEndpoint("ExampleUi", false))
+			var dataSource absrouting.IEndpointDataSource = source
+			if test.lookup {
+				dataSource = &testLookupEndpointDataSource{testEndpointDataSource: source}
+			}
+
+			path := "/example/User/Login"
+			if !test.lookup {
+				path = "example/User/Login/"
+			}
+			ctx := newPreflightContext("https://named.example", "POST", "X-Token").withPath(path)
+			current := newCorsEndpoint("CurrentPolicy", false)
+			ctx.endpoint = current
+			useTestEndpointDataSource(ctx, dataSource)
+
+			nextCalled := false
+			middleware.InvokeAsync(ctx, func(http.IHttpContext) threading.Task {
+				nextCalled = true
+				return threading.CompletedTask()
+			}).Wait()
+			if nextCalled {
+				t.Fatal("preflight must not invoke next")
+			}
+			if ctx.GetEndPoint() != current {
+				t.Fatal("preflight endpoint resolution must not mutate the current endpoint")
+			}
+			response := ctx.Response().(*testResponse)
+			if response.status != status.NoContent || !response.completed {
+				t.Fatalf("preflight status=%d completed=%v", response.status, response.completed)
+			}
+			if got := response.Headers().Get(header.AccessControlAllowOrigin); got != "https://named.example" {
+				t.Fatalf("preflight endpoint policy origin = %q", got)
+			}
+		})
+	}
+}
+
+func TestMiddlewarePreflightFallsBackToCurrentEndpointWhenTargetIsMissing(t *testing.T) {
+	options := newTestOptions(t)
+	options.AddDefaultPolicy(func(builder *PolicyBuilder) {
+		builder.WithOrigins("https://default.example").WithMethods("POST").WithHeaders("X-Token")
+	})
+	options.AddPolicyByBuilder("CurrentPolicy", func(builder *PolicyBuilder) {
+		builder.WithOrigins("https://current.example").WithMethods("POST").WithHeaders("X-Token")
+	})
+	middleware, _ := newTestMiddleware(t, options, "")
+
+	source := &testLookupEndpointDataSource{testEndpointDataSource: newTestEndpointDataSource()}
+	source.add(methods.GET, "/example/User/Login", newCorsEndpoint("ExampleUi", false))
+	ctx := newPreflightContext("https://current.example", "POST", "X-Token").withPath("/example/User/Login")
+	ctx.endpoint = newCorsEndpoint("CurrentPolicy", false)
+	useTestEndpointDataSource(ctx, source)
+
+	nextCalled := false
+	middleware.InvokeAsync(ctx, func(http.IHttpContext) threading.Task {
+		nextCalled = true
+		return threading.CompletedTask()
+	}).Wait()
+	if nextCalled {
+		t.Fatal("preflight must not invoke next")
+	}
+	response := ctx.Response().(*testResponse)
+	if got := response.Headers().Get(header.AccessControlAllowOrigin); got != "https://current.example" {
+		t.Fatalf("preflight fallback policy origin = %q", got)
+	}
+}
+
+func TestMiddlewarePreflightEmptyRequestedMethodEndpointPolicyUsesDefaultPolicy(t *testing.T) {
+	options := newTestOptions(t)
+	options.AddDefaultPolicy(func(builder *PolicyBuilder) { configureExplicitPolicy(builder) })
+	middleware, _ := newTestMiddleware(t, options, "")
+
+	source := &testLookupEndpointDataSource{testEndpointDataSource: newTestEndpointDataSource()}
+	source.add(methods.POST, "/example/User/Login", newCorsEndpoint("", false))
+	ctx := newPreflightContext("https://app.example", "POST", "X-Token").withPath("/example/User/Login")
+	useTestEndpointDataSource(ctx, source)
+
+	nextCalled := false
+	middleware.InvokeAsync(ctx, func(http.IHttpContext) threading.Task {
+		nextCalled = true
+		return threading.CompletedTask()
+	}).Wait()
+	if nextCalled {
+		t.Fatal("preflight with an empty endpoint policy must not invoke next")
+	}
+	response := ctx.Response().(*testResponse)
+	if response.status != status.NoContent || !response.completed {
+		t.Fatalf("preflight status=%d completed=%v", response.status, response.completed)
+	}
+	if got := response.Headers().Get(header.AccessControlAllowOrigin); got != "https://app.example" {
+		t.Fatalf("default policy origin = %q", got)
+	}
+}
+
+func TestMiddlewarePreflightMissingRequestedMethodEndpointPolicyFailsClosed(t *testing.T) {
+	options := newTestOptions(t)
+	options.AddDefaultPolicy(func(builder *PolicyBuilder) { configureExplicitPolicy(builder) })
+	middleware, _ := newTestMiddleware(t, options, "")
+
+	source := &testLookupEndpointDataSource{testEndpointDataSource: newTestEndpointDataSource()}
+	source.add(methods.POST, "/example/User/Login", newCorsEndpoint("missing", false))
+	ctx := newPreflightContext("https://app.example", "POST", "X-Token").withPath("/example/User/Login")
+	useTestEndpointDataSource(ctx, source)
+
+	nextCalled := false
+	middleware.InvokeAsync(ctx, func(http.IHttpContext) threading.Task {
+		nextCalled = true
+		return threading.CompletedTask()
+	}).Wait()
+	if nextCalled {
+		t.Fatal("preflight with a missing endpoint policy must not invoke next")
+	}
+	assertDeniedPreflight(t, ctx)
+}
+
+func TestMiddlewarePreflightInvalidRequestedMethodFailsClosed(t *testing.T) {
+	options := newTestOptions(t)
+	options.AddDefaultPolicy(func(builder *PolicyBuilder) { configureExplicitPolicy(builder) })
+	middleware, _ := newTestMiddleware(t, options, "")
+
+	source := &testLookupEndpointDataSource{testEndpointDataSource: newTestEndpointDataSource()}
+	source.add(methods.POST, "/example/User/Login", newCorsEndpoint("ExampleUi", false))
+	ctx := newPreflightContext("https://app.example", "POST", "X-Token").withPath("/example/User/Login")
+	ctx.withHeader(header.AccessControlRequestMethod, "DELETE")
+	useTestEndpointDataSource(ctx, source)
+
+	nextCalled := false
+	middleware.InvokeAsync(ctx, func(http.IHttpContext) threading.Task {
+		nextCalled = true
+		return threading.CompletedTask()
+	}).Wait()
+	if nextCalled {
+		t.Fatal("preflight with an invalid requested method must not invoke next")
+	}
+	assertDeniedPreflight(t, ctx)
+}
+
+func TestMiddlewareEmptyEndpointPolicyUsesDefaultPolicy(t *testing.T) {
 	options := newTestOptions(t)
 	options.AddDefaultPolicy(func(builder *PolicyBuilder) { configureExplicitPolicy(builder) })
 	middleware, _ := newTestMiddleware(t, options, "")
 
 	normal := newTestRoutingContext(methods.GET).withHeader(header.Origin, "https://app.example")
-	normal.endpoint = newCorsEndpoint("")
+	normal.endpoint = newCorsEndpoint("", false)
 	nextCalled := false
 	middleware.InvokeAsync(normal, func(http.IHttpContext) threading.Task {
 		nextCalled = true
@@ -604,12 +830,12 @@ func TestMiddlewareEmptyEndpointPolicySkipsOrShortCircuitsPreflight(t *testing.T
 		t.Fatal("normal request with empty endpoint CORS policy must call next")
 	}
 	normal.Response().CompleteAsync().Wait()
-	if got := normal.Response().Headers().Get(header.AccessControlAllowOrigin); got != "" {
-		t.Fatalf("empty endpoint policy wrote origin header %q", got)
+	if got := normal.Response().Headers().Get(header.AccessControlAllowOrigin); got != "https://app.example" {
+		t.Fatalf("empty endpoint policy origin = %q", got)
 	}
 
 	preflight := newPreflightContext("https://app.example", "POST", "X-Token")
-	preflight.endpoint = newCorsEndpoint("")
+	preflight.endpoint = newCorsEndpoint("", false)
 	nextCalled = false
 	middleware.InvokeAsync(preflight, func(http.IHttpContext) threading.Task {
 		nextCalled = true
@@ -621,6 +847,66 @@ func TestMiddlewareEmptyEndpointPolicySkipsOrShortCircuitsPreflight(t *testing.T
 	response := preflight.Response().(*testResponse)
 	if response.status != status.NoContent || !response.completed {
 		t.Fatalf("empty endpoint preflight status=%d completed=%v", response.status, response.completed)
+	}
+	if got := response.Headers().Get(header.AccessControlAllowOrigin); got != "https://app.example" {
+		t.Fatalf("empty endpoint preflight origin = %q", got)
+	}
+}
+
+func TestMiddlewareEndpointCorsSkipDisablesNamedPolicy(t *testing.T) {
+	options := newTestOptions(t)
+	options.AddDefaultPolicy(func(builder *PolicyBuilder) { configureExplicitPolicy(builder) })
+	options.AddPolicyByBuilder("named", func(builder *PolicyBuilder) { configureExplicitPolicy(builder) })
+	middleware, _ := newTestMiddleware(t, options, "")
+
+	normal := newTestRoutingContext(methods.GET).withHeader(header.Origin, "https://app.example")
+	normal.endpoint = newCorsEndpoint("named", true)
+	nextCalled := false
+	middleware.InvokeAsync(normal, func(http.IHttpContext) threading.Task {
+		nextCalled = true
+		return threading.CompletedTask()
+	}).Wait()
+	if !nextCalled {
+		t.Fatal("normal request with CORS skip must call next")
+	}
+	normal.Response().CompleteAsync().Wait()
+	if got := normal.Response().Headers().Get(header.AccessControlAllowOrigin); got != "" {
+		t.Fatalf("CORS skip wrote origin header %q", got)
+	}
+
+	preflight := newPreflightContext("https://app.example", "POST", "X-Token")
+	preflight.endpoint = newCorsEndpoint("named", true)
+	nextCalled = false
+	middleware.InvokeAsync(preflight, func(http.IHttpContext) threading.Task {
+		nextCalled = true
+		return threading.CompletedTask()
+	}).Wait()
+	if nextCalled {
+		t.Fatal("preflight with CORS skip must not call next")
+	}
+	assertDeniedPreflight(t, preflight)
+}
+
+func TestMiddlewareMissingDefaultPolicyLogsResolvedName(t *testing.T) {
+	options := newTestOptions(t)
+	middleware, logger := newTestMiddleware(t, options, "")
+	ctx := newTestRoutingContext(methods.GET).withHeader(header.Origin, "https://app.example")
+	ctx.endpoint = newCorsEndpoint("", false)
+
+	nextCalled := false
+	middleware.InvokeAsync(ctx, func(http.IHttpContext) threading.Task {
+		nextCalled = true
+		return threading.CompletedTask()
+	}).Wait()
+	if !nextCalled {
+		t.Fatal("missing default policy must fall back to next")
+	}
+	if !logger.hasWarningContaining(options.DefaultPolicyName().Get()) {
+		t.Fatal("missing default policy warning must contain the resolved policy name")
+	}
+	ctx.Response().CompleteAsync().Wait()
+	if got := ctx.Response().Headers().Get(header.AccessControlAllowOrigin); got != "" {
+		t.Fatalf("missing default policy wrote origin header %q", got)
 	}
 }
 
@@ -646,7 +932,7 @@ func TestMiddlewareFallsBackSafely(t *testing.T) {
 
 	t.Run("missing policy", func(t *testing.T) {
 		ctx := newTestRoutingContext(methods.GET).withHeader(header.Origin, "https://app.example")
-		ctx.endpoint = newCorsEndpoint("missing")
+		ctx.endpoint = newCorsEndpoint("missing", false)
 		nextCalled := false
 		middleware.InvokeAsync(ctx, func(http.IHttpContext) threading.Task {
 			nextCalled = true
@@ -789,7 +1075,7 @@ func newTestMiddleware(t *testing.T, options *Options, name string) (*middleware
 
 func newTestContext(method methods.HttpMethod) *testContext {
 	return &testContext{
-		request: &testRequest{method: method, headers: header.NewDefaultHeader()},
+		request: &testRequest{method: method, path: "/", headers: header.NewDefaultHeader()},
 		response: &testResponse{
 			headers: header.NewDefaultHeader(),
 		},
@@ -804,6 +1090,17 @@ func newTestRoutingContext(method methods.HttpMethod) *testRoutingContext {
 func (t *testRoutingContext) withHeader(name, value string) *testRoutingContext {
 	t.request.headers.Add(name, value)
 	return t
+}
+
+func (t *testRoutingContext) withPath(path string) *testRoutingContext {
+	t.request.path = path
+	return t
+}
+
+func useTestEndpointDataSource(ctx *testRoutingContext, source absrouting.IEndpointDataSource) {
+	services := core.New[*ginject.ServiceCollection]()
+	services.AddsSingletonByInstance(core.TypeOf[absrouting.IEndpointDataSource](), source)
+	ctx.RequestServices().Set(services.BuildServiceProvider(nil))
 }
 
 func newPreflightContext(origin, method, requestedHeaders string) *testRoutingContext {
@@ -824,6 +1121,36 @@ func assertStrings(t *testing.T, name string, got, want []string) {
 	for index := range want {
 		if got[index] != want[index] {
 			t.Fatalf("%s = %#v, want %#v", name, got, want)
+		}
+	}
+}
+
+func assertDeniedPreflight(t *testing.T, ctx *testRoutingContext) {
+	t.Helper()
+	response := ctx.Response().(*testResponse)
+	if response.status != status.NoContent || !response.completed || response.bodyBytes != 0 {
+		t.Fatalf("denied preflight status=%d completed=%v body=%d", response.status, response.completed, response.bodyBytes)
+	}
+	for _, name := range []string{
+		header.AccessControlAllowOrigin,
+		header.AccessControlAllowCredentials,
+		header.AccessControlAllowMethods,
+		header.AccessControlAllowHeaders,
+		header.AccessControlExposeHeaders,
+		header.AccessControlMaxAge,
+	} {
+		if got := response.Headers().Get(name); got != "" {
+			t.Fatalf("denied preflight wrote %s=%q", name, got)
+		}
+	}
+	vary := response.Headers().Get(header.Vary)
+	for _, name := range []string{
+		header.AccessControlRequestMethod,
+		header.AccessControlRequestHeaders,
+		header.Origin,
+	} {
+		if !strings.Contains(vary, name) {
+			t.Fatalf("denied preflight Vary=%q, missing %q", vary, name)
 		}
 	}
 }
@@ -876,16 +1203,35 @@ func (t *testLogger) warningCount() int {
 	return count
 }
 
+func (t *testLogger) hasWarningContaining(value string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, message := range t.messages {
+		if strings.HasPrefix(message, string(logging.WARNING)+":") && strings.Contains(message, value) {
+			return true
+		}
+	}
+	return false
+}
+
 type testContext struct {
 	http.IHttpContext
-	request  *testRequest
-	response *testResponse
-	items    map[any]any
+	request         *testRequest
+	response        *testResponse
+	items           map[any]any
+	serviceProvider core.IServiceProvider
 }
 
 func (t *testContext) Request() http.IHttpRequest   { return t.request }
 func (t *testContext) Response() http.IHttpResponse { return t.response }
 func (t *testContext) Items() map[any]any           { return t.items }
+func (t *testContext) RequestServices() core.Property[core.IServiceProvider] {
+	return core.PropertyFactory(func() core.IServiceProvider {
+		return t.serviceProvider
+	}, func(provider core.IServiceProvider) {
+		t.serviceProvider = provider
+	})
+}
 func (t *testContext) GetItem(key any) (any, bool) {
 	value, ok := t.items[key]
 	return value, ok
@@ -906,12 +1252,19 @@ func (t *testRoutingContext) SetEndPoint(endpoint absrouting.IEndpoint) {
 type testRequest struct {
 	http.IHttpRequest
 	method  methods.HttpMethod
+	path    string
 	headers *header.DefaultHeader
 }
 
 func (t *testRequest) Method() core.Property[methods.HttpMethod] {
 	return core.PropertyFactory(func() methods.HttpMethod { return t.method }, func(method methods.HttpMethod) {
 		t.method = method
+	})
+}
+
+func (t *testRequest) Path() core.Property[string] {
+	return core.PropertyFactory(func() string { return t.path }, func(path string) {
+		t.path = path
 	})
 }
 
@@ -1033,6 +1386,42 @@ type testEndpoint struct {
 	metadata absrouting.IEndpointMetadata
 }
 
+type testEndpointDataSource struct {
+	endpoints map[methods.HttpMethod]map[string]absrouting.IEndpoint
+}
+
+func newTestEndpointDataSource() *testEndpointDataSource {
+	return &testEndpointDataSource{endpoints: make(map[methods.HttpMethod]map[string]absrouting.IEndpoint)}
+}
+
+func (t *testEndpointDataSource) add(method methods.HttpMethod, path string, endpoint absrouting.IEndpoint) {
+	if t.endpoints[method] == nil {
+		t.endpoints[method] = make(map[string]absrouting.IEndpoint)
+	}
+	t.endpoints[method][path] = endpoint
+}
+
+func (t *testEndpointDataSource) Endpoints() map[methods.HttpMethod]map[string]absrouting.IEndpoint {
+	snapshot := make(map[methods.HttpMethod]map[string]absrouting.IEndpoint, len(t.endpoints))
+	for method, endpoints := range t.endpoints {
+		copied := make(map[string]absrouting.IEndpoint, len(endpoints))
+		for path, endpoint := range endpoints {
+			copied[path] = endpoint
+		}
+		snapshot[method] = copied
+	}
+	return snapshot
+}
+
+type testLookupEndpointDataSource struct {
+	*testEndpointDataSource
+}
+
+func (t *testLookupEndpointDataSource) TryGetEndpoint(method methods.HttpMethod, path string) (absrouting.IEndpoint, bool) {
+	endpoint, ok := t.endpoints[method][path]
+	return endpoint, ok
+}
+
 func newTestEndpoint(metadata absrouting.IEndpointMetadata) *testEndpoint {
 	return &testEndpoint{metadata: metadata}
 }
@@ -1041,9 +1430,11 @@ func (t *testEndpoint) Metadata() absrouting.IEndpointMetadata { return t.metada
 
 type testCorsMetadata struct {
 	name string
+	skip bool
 }
 
 func (t *testCorsMetadata) PolicyName() string { return t.name }
+func (t *testCorsMetadata) Skip() bool         { return t.skip }
 
 type testEndpointMetadata struct {
 	values map[string][]any
@@ -1060,9 +1451,9 @@ func (t *testEndpointMetadata) Set(key string, value any) {
 	t.values[key] = append(t.values[key], value)
 }
 
-func newCorsEndpoint(policyName string) *testEndpoint {
+func newCorsEndpoint(policyName string, skip bool) *testEndpoint {
 	metadata := &testEndpointMetadata{values: make(map[string][]any)}
-	metadata.Set(corsMetadataKey, &testCorsMetadata{name: policyName})
+	metadata.Set(corsMetadataKey, &testCorsMetadata{name: policyName, skip: skip})
 	return newTestEndpoint(metadata)
 }
 

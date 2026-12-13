@@ -128,15 +128,11 @@ func (t *service) isOriginAllowed(p *Policy, origin string) bool {
 }
 
 func (t *service) isPreflightRequestAllowed(p *Policy, headers header.IHeader) bool {
-	methodValues := headers.Values(header.AccessControlRequestMethod)
-	if len(methodValues) != 1 {
+	requestedMethod, ok := singlePreflightMethod(headers)
+	if !ok {
 		return false
 	}
-	requestedMethod := strings.TrimSpace(methodValues[0])
-	if requestedMethod == "" || strings.ContainsAny(requestedMethod, ",\r\n\t ") {
-		return false
-	}
-	if !p.AllowAnyMethod() && !containsCorsValue(p.Methods, requestedMethod) {
+	if !p.AllowAnyMethod() && !containsCorsValue(p.Methods, string(requestedMethod)) {
 		return false
 	}
 
@@ -302,11 +298,16 @@ func containsCorsValue(values []generic.StringValue, target string) bool {
 func appendVary(h header.IHeader, names ...string) {
 	merged := make([]string, 0, len(names))
 	seen := make(map[string]bool, len(names))
+	wildcard := false
 	for _, value := range h.Values(header.Vary) {
 		for _, part := range strings.Split(value, ",") {
 			part = strings.TrimSpace(part)
 			if part == "" {
 				continue
+			}
+			if part == "*" {
+				wildcard = true
+				break
 			}
 			key := strings.ToLower(part)
 			if seen[key] {
@@ -315,8 +316,19 @@ func appendVary(h header.IHeader, names ...string) {
 			seen[key] = true
 			merged = append(merged, part)
 		}
+		if wildcard {
+			break
+		}
+	}
+	if wildcard {
+		h.Set(header.Vary, "*")
+		return
 	}
 	for _, name := range names {
+		if name == "*" {
+			h.Set(header.Vary, "*")
+			return
+		}
 		key := strings.ToLower(name)
 		if seen[key] {
 			continue

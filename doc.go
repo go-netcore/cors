@@ -13,10 +13,10 @@
 //
 // # Requirements
 //
-// Go 1.21 or later, github.com/go-netcore/abs v1.0.2 or a compatible version,
-// github.com/go-netcore/core v1.0.2 or a compatible version,
-// github.com/go-netcore/ginject v1.0.1 or a compatible version, and
-// github.com/go-netcore/options v1.0.1 or a compatible version are required.
+// Go 1.21 or later, github.com/go-netcore/abs v1.0.4 or a compatible version,
+// github.com/go-netcore/core v1.0.4 or a compatible version,
+// github.com/go-netcore/ginject v1.0.3 or a compatible version, and
+// github.com/go-netcore/options v1.0.4 or a compatible version are required.
 //
 // # Usage
 //
@@ -34,9 +34,14 @@
 //
 // AddCors registers options, ICorsService, and ICorsPolicyProvider. UseCors
 // installs middleware with the default policy. UseCorsByPolicy selects a named
-// policy statically. If a routing endpoint carries an ICorsMetadata value, its
-// non-empty policy name overrides both; an empty endpoint policy disables CORS
-// for that endpoint.
+// policy statically. If a routing endpoint carries an ICorsMetadata value,
+// Skip disables CORS; otherwise a non-empty policy name overrides both and an
+// empty name selects the default policy. An endpoint without CORS metadata keeps
+// the middleware's static selection. During preflight, endpoint metadata is resolved from the
+// endpoint that handles the method named by Access-Control-Request-Method. This
+// keeps controller-level named policies effective even though the current
+// request method is OPTIONS. The current endpoint is used as a fallback when the
+// requested endpoint cannot be resolved.
 //
 // # Policies
 //
@@ -54,11 +59,18 @@
 // method and requested headers against the policy, applies permitted CORS
 // response headers, and completes with 204. A denied preflight still completes
 // with 204 but omits CORS permission headers, so the browser blocks it.
+// A preflight that cannot resolve a named or default policy, or whose endpoint
+// sets Skip, also completes with 204 without invoking the next handler. The
+// middleware reads endpoint metadata without changing the endpoint selected on
+// the current request context. A missing-policy warning includes the resolved
+// policy name.
 //
 // For ordinary requests, permitted CORS headers are applied through the response
 // OnStarting callback. A rejected explicit origin still writes Vary: Origin when
 // origin-dependent policy was evaluated, but no permission headers are written.
 // Requests without Origin and non-CORS methods continue through the pipeline.
+// Ordinary requests that cannot resolve a policy also continue through the
+// pipeline.
 // Multiple, empty, comma-separated, or malformed Origin values are not treated as
 // an allowed origin.
 //
@@ -85,8 +97,9 @@
 // Origin matching provides exact configured values or a caller-supplied predicate;
 // built-in subdomain, port-range, and wildcard-pattern matching are not provided.
 // There is no dynamic policy reload, Access-Control-Allow-Private-Network support,
-// or public helper for attaching endpoint metadata. Preflight denial is represented
-// by a 204 without CORS permission headers rather than a distinct error status.
+// or public helper for attaching endpoint metadata. Preflight denial and missing
+// preflight policies are represented by a 204 without CORS permission headers
+// rather than a distinct error status.
 // CORS controls browser reads and does not prevent direct HTTP clients from calling
 // the service.
 //

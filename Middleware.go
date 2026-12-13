@@ -15,6 +15,7 @@ import (
 	"github.com/go-netcore/abs/routing"
 	"github.com/go-netcore/core/logging"
 	"github.com/go-netcore/core/threading"
+	"github.com/go-netcore/ginject"
 	"github.com/go-netcore/options"
 )
 
@@ -68,9 +69,10 @@ func (t *middleware) InvokeAsync(ctx http.IHttpContext, next http.RequestHandler
 		t.log(logging.WARNING, "cors middleware requires routing.IHttpContext, got %T", ctx)
 		return next(ctx)
 	}
+	isPreflight := isCorsPreflightRequest(ctx)
 
 	var metas []any
-	if endpoint := c.GetEndPoint(); endpoint != nil {
+	if endpoint := t.resolveEndpoint(c, isPreflight); endpoint != nil {
 		if metadata := endpoint.Metadata(); metadata != nil {
 			metas = metadata.Get(corsMetadataKey)
 		}
@@ -78,21 +80,27 @@ func (t *middleware) InvokeAsync(ctx http.IHttpContext, next http.RequestHandler
 	name := t._n
 	if len(metas) > 0 {
 		if meta, ok := metas[0].(ICorsMetadata); ok {
-			policyName := strings.TrimSpace(meta.PolicyName())
-			if policyName == "" {
-				if isCorsPreflightRequest(ctx) {
-					return t.completePreflight(ctx)
+			if meta.Skip() {
+				if isPreflight {
+					return t.completeDeniedPreflight(ctx)
 				}
 				return next(ctx)
 			}
-			name = policyName
+			name = strings.TrimSpace(meta.PolicyName())
 		}
 	}
 
 	policy := t._p.GetPolicyAsync(c, name).Result()
 	if policy == nil {
 		if !t._o.LogWarningSuppressed() {
-			t.log(logging.WARNING, "not found cors policy")
+			resolvedName := name
+			if strings.TrimSpace(resolvedName) == "" {
+				resolvedName = t._o.DefaultPolicyName().Get()
+			}
+			t.log(logging.WARNING, "not found cors policy: %s", resolvedName)
+		}
+		if isPreflight {
+			return t.completeDeniedPreflight(ctx)
 		}
 		return next(ctx)
 	}
@@ -126,21 +134,123 @@ func (t *middleware) InvokeAsync(ctx http.IHttpContext, next http.RequestHandler
 	return next(ctx)
 }
 
+// resolveEndpoint 解析当前请求用于读取 CORS 元数据的端点。
+// 普通请求直接使用上下文中的端点；预检请求优先按 Access-Control-Request-Method
+// 查找目标业务端点，找不到时回退到当前端点。
+func (t *middleware) resolveEndpoint(ctx routing.IHttpContext, isPreflight bool) routing.IEndpoint {
+	if !isPreflight {
+		return ctx.GetEndPoint()
+	}
+	method, ok := singlePreflightMethod(ctx.Request().Headers())
+	if !ok {
+		return ctx.GetEndPoint()
+	}
+	source := endpointDataSource(ctx)
+	if source == nil {
+		return ctx.GetEndPoint()
+	}
+
+	path := ctx.Request().Path().Get()
+	if lookup, ok := source.(routing.IEndpointDataSourceLookup); ok {
+		if endpoint, found := lookup.TryGetEndpoint(method, path); found {
+			return endpoint
+		}
+		return ctx.GetEndPoint()
+	}
+	if endpoint := endpointFromSnapshot(source, method, path); endpoint != nil {
+		return endpoint
+	}
+	return ctx.GetEndPoint()
+}
+
+// endpointDataSource 从请求服务中可选解析端点数据源。
+// 未注册路由服务或当前上下文没有服务提供器时返回 nil，不影响 CORS 的其他行为。
+func endpointDataSource(ctx http.IHttpContext) routing.IEndpointDataSource {
+	services := ctx.RequestServices()
+	if services == nil {
+		return nil
+	}
+	provider := services.Get()
+	if provider == nil {
+		return nil
+	}
+	source, ok := ginject.GetService[routing.IEndpointDataSource](provider)
+	if !ok {
+		return nil
+	}
+	return source
+}
+
+// endpointFromSnapshot 从端点数据源快照中按请求方法和规范化路径查找端点。
+// 该路径用于数据源没有实现 IEndpointDataSourceLookup 时的兼容查询。
+func endpointFromSnapshot(source routing.IEndpointDataSource, method methods.HttpMethod, path string) routing.IEndpoint {
+	endpoints := source.Endpoints()
+	if endpoints == nil {
+		return nil
+	}
+	return endpoints[method][normalizeCorsEndpointPath(path)]
+}
+
+// normalizeCorsEndpointPath 按路由模块的规则规范化端点路径。
+// 空路径转换为根路径，并补齐前导斜杠、移除末尾斜杠。
+func normalizeCorsEndpointPath(path string) string {
+	if path == "" {
+		return "/"
+	}
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+	for len(path) > 1 && strings.HasSuffix(path, "/") {
+		path = strings.TrimSuffix(path, "/")
+	}
+	return path
+}
+
+// completePreflight 以 204 状态完成预检响应。
 func (t *middleware) completePreflight(ctx http.IHttpContext) threading.Task {
 	ctx.Response().StatusCode().Set(status.NoContent)
 	return ctx.Response().CompleteAsync()
 }
 
+// completeDeniedPreflight 完成被拒绝的预检响应。
+// 响应只写入必要的 Vary，不写任何 CORS 权限响应头。
+func (t *middleware) completeDeniedPreflight(ctx http.IHttpContext) threading.Task {
+	headers := ctx.Request().Headers()
+	responseHeaders := ctx.Response().Headers()
+	appendVary(responseHeaders, header.AccessControlRequestMethod, header.AccessControlRequestHeaders)
+	if _, ok := singleOrigin(headers); ok {
+		appendVary(responseHeaders, header.Origin)
+	}
+	return t.completePreflight(ctx)
+}
+
+// log 使用可选的 logger 输出 CORS 中间件日志。
 func (t *middleware) log(level logging.LogLevel, format string, args ...any) {
 	if t._l != nil {
 		t._l.Log(level, format, args...)
 	}
 }
 
+// isCorsPreflightRequest 判断当前请求是否为 CORS 预检请求。
+// 预检请求必须是带单个有效 Origin 和 Access-Control-Request-Method 的 OPTIONS 请求。
 func isCorsPreflightRequest(ctx http.IHttpContext) bool {
 	headers := ctx.Request().Headers()
 	_, hasOrigin := singleOrigin(headers)
 	return methods.IsOptions(ctx.Request().Method().Get()) && hasOrigin && headers.ContainsKey(header.AccessControlRequestMethod)
+}
+
+// singlePreflightMethod 读取预检请求中的唯一合法目标方法。
+// 多个值、空值或包含分隔符及控制字符的方法均视为非法。
+func singlePreflightMethod(headers header.IHeader) (methods.HttpMethod, bool) {
+	methodValues := headers.Values(header.AccessControlRequestMethod)
+	if len(methodValues) != 1 {
+		return "", false
+	}
+	method := strings.TrimSpace(methodValues[0])
+	if method == "" || strings.ContainsAny(method, ",\r\n\t ") {
+		return "", false
+	}
+	return methods.HttpMethod(method), true
 }
 
 type responseState struct {

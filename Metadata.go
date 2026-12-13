@@ -4,6 +4,11 @@
 
 package cors
 
+// ICorsMetadata controls CORS policy selection for a routing endpoint.
+// When Skip is true, the endpoint disables CORS regardless of PolicyName.
+// Otherwise, a non-empty PolicyName selects a named policy and an empty name
+// selects the default policy.
 type ICorsMetadata interface {
 	PolicyName() string
+	Skip() bool
 }

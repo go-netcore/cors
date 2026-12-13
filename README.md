@@ -18,11 +18,11 @@
 ## 使用要求
 
 - Go 1.21 或更高版本。
-- `github.com/go-netcore/abs v1.0.2` 或兼容版本。
-- `github.com/go-netcore/core v1.0.2` 或兼容版本。
-- `github.com/go-netcore/ginject v1.0.1` 或兼容版本。
-- `github.com/go-netcore/options v1.0.1` 或兼容版本。
-- 快速开始示例还使用 `github.com/go-netcore/http v1.0.1` 构建管线。
+- `github.com/go-netcore/abs v1.0.4` 或兼容版本。
+- `github.com/go-netcore/core v1.0.4` 或兼容版本。
+- `github.com/go-netcore/ginject v1.0.3` 或兼容版本。
+- `github.com/go-netcore/options v1.0.4` 或兼容版本。
+- 快速开始示例还使用 `github.com/go-netcore/http v1.0.2` 构建管线。
 
 ## 安装
 
@@ -72,7 +72,9 @@ func main() {
 }
 ```
 
-`UseCors` 使用默认策略；`UseCorsByPolicy(name, app)` 为整段管线固定一个命名策略。路由端点若携带 `ICorsMetadata`，其非空策略名会覆盖静态选择；空策略名表示该端点不启用 CORS。
+`UseCors` 使用默认策略；`UseCorsByPolicy(name, app)` 为整段管线固定一个命名策略。路由端点若携带 `ICorsMetadata`，`Skip() == true` 会禁用该端点的 CORS；否则非空策略名覆盖静态选择，空策略名使用默认策略。端点没有 CORS 元数据时沿用中间件的静态选择。
+
+预检阶段的目标端点是 `Access-Control-Request-Method` 指定的方法在当前路径上的端点，而不是当前 `OPTIONS` 请求匹配到的端点。因此 controller 返回的命名策略在浏览器预检中同样生效。中间件只读取目标端点元数据，不修改当前上下文已设置的端点。
 
 ## 策略模型
 
@@ -91,6 +93,8 @@ func main() {
 
 预检请求定义为带单个有效 `Origin`、带 `Access-Control-Request-Method` 的 OPTIONS 请求。中间件会校验请求方法和 `Access-Control-Request-Headers`；允许时写入 CORS 头并返回 204，拒绝时仍返回 204，但不写 CORS 权限头，由浏览器阻止实际请求。
 
+预检请求找不到命名策略或默认策略，或端点通过 `Skip() == true` 显式禁用 CORS 时，直接返回 204 并写入必要的 `Vary`，不会进入后续管线；策略缺失时警告日志会输出最终解析到的策略名。普通请求找不到策略时仍继续后续管线，以保持 CORS 不承担服务端访问控制的边界。
+
 普通请求在响应 `OnStarting` 阶段写入允许的 CORS 头。显式来源被拒绝时只保留 `Vary: Origin`，不写 `Access-Control-Allow-Origin`。无 `Origin` 的请求和非 CORS 请求继续后续管线。
 
 预检响应会为 `Access-Control-Request-Method` 和 `Access-Control-Request-Headers` 增加 `Vary`。启用凭据并允许任意方法或请求头时，响应回显客户端请求的方法或头名，而不是发送与凭据不兼容的 `*`。
@@ -101,6 +105,7 @@ func main() {
 - `WithExposedHeaders("*")` 与 `AllowCredentials` 的组合会被拒绝。
 - 多个、空值、逗号拼接或包含换行的 `Origin` 不会被视为允许来源。
 - 显式来源策略写入 `Vary: Origin`；预检额外声明请求方法和请求头对应的 `Vary`。
+- 预检无论被允许、被拒绝还是找不到策略，都由 CORS 中间件结束，不调用后续处理器。
 - 策略应在服务开始接收流量前配置完成，之后视为只读。
 
 ## 并发与生命周期
@@ -114,7 +119,7 @@ func main() {
 - 来源匹配只提供精确字符串或自定义函数，不内置子域名、端口范围或通配模式。
 - 不提供策略动态重载或 `Access-Control-Allow-Private-Network`。
 - 没有公开的端点元数据挂载辅助函数；当前由 MVC 等上层模块集成 `ICorsMetadata`。
-- 预检拒绝以“204 且无 CORS 权限头”表示，不使用独立错误状态。
+- 预检拒绝和策略缺失均以“204 且无 CORS 权限头”表示，不使用独立错误状态。
 - CORS 不替代认证、授权、CSRF 防护或服务端访问控制。
 
 ## 文档

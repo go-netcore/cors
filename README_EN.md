@@ -18,11 +18,11 @@ This module is middleware only. It does not create an HTTP server, host, or endp
 ## Requirements
 
 - Go 1.21 or later.
-- `github.com/go-netcore/abs v1.0.2` or a compatible version.
-- `github.com/go-netcore/core v1.0.2` or a compatible version.
-- `github.com/go-netcore/ginject v1.0.1` or a compatible version.
-- `github.com/go-netcore/options v1.0.1` or a compatible version.
-- The quick-start example also uses `github.com/go-netcore/http v1.0.1` to construct the pipeline.
+- `github.com/go-netcore/abs v1.0.4` or a compatible version.
+- `github.com/go-netcore/core v1.0.4` or a compatible version.
+- `github.com/go-netcore/ginject v1.0.3` or a compatible version.
+- `github.com/go-netcore/options v1.0.4` or a compatible version.
+- The quick-start example also uses `github.com/go-netcore/http v1.0.2` to construct the pipeline.
 
 ## Installation
 
@@ -72,7 +72,9 @@ func main() {
 }
 ```
 
-`UseCors` selects the default policy. `UseCorsByPolicy(name, app)` fixes a named policy for the entire pipeline. A routing endpoint carrying `ICorsMetadata` overrides the static selection with its non-empty policy name; an empty name disables CORS for that endpoint.
+`UseCors` selects the default policy. `UseCorsByPolicy(name, app)` fixes a named policy for the entire pipeline. For a routing endpoint carrying `ICorsMetadata`, `Skip() == true` disables CORS; otherwise a non-empty policy name overrides the static selection and an empty name selects the default policy. An endpoint without CORS metadata keeps the middleware's static selection.
+
+During preflight, the target endpoint is the endpoint for the method named by `Access-Control-Request-Method` at the current path, not the endpoint matched by the current `OPTIONS` request. Controller-level named policies therefore remain effective for browser preflight. The middleware reads target endpoint metadata without changing the endpoint selected on the context.
 
 ## Policy Model
 
@@ -91,6 +93,8 @@ func main() {
 
 A preflight request is an OPTIONS request with one valid `Origin` and an `Access-Control-Request-Method` header. The middleware validates both the requested method and `Access-Control-Request-Headers`. A permitted preflight writes CORS headers and completes with 204; a denied preflight also completes with 204 but omits CORS permission headers, allowing the browser to block the real request.
 
+When a preflight cannot resolve a named or default policy, or an endpoint explicitly disables CORS with `Skip() == true`, the middleware completes with 204 and writes the required `Vary` headers without invoking the next handler. A missing-policy warning includes the resolved policy name. Ordinary requests with no policy still continue through the pipeline so CORS does not become server-side access control.
+
 Ordinary requests receive permitted CORS headers from the response `OnStarting` callback. A rejected explicit origin retains `Vary: Origin` but receives no `Access-Control-Allow-Origin`. Requests without `Origin`, and non-CORS methods, continue through the pipeline.
 
 Preflight responses add `Vary` for `Access-Control-Request-Method` and `Access-Control-Request-Headers`. When credentials and any-method or any-header mode are enabled together, the response echoes requested values instead of emitting a wildcard incompatible with credentials.
@@ -101,6 +105,7 @@ Preflight responses add `Vary` for `Access-Control-Request-Method` and `Access-C
 - The combination of `WithExposedHeaders("*")` and `AllowCredentials` is rejected.
 - Multiple, empty, comma-joined, or line-broken `Origin` values are never treated as an allowed origin.
 - Explicit-origin policies write `Vary: Origin`; preflight also varies by requested method and headers.
+- Every preflight, whether permitted, denied, or missing a policy, is completed by the CORS middleware and never invokes the next handler.
 - Policies should be complete before traffic starts and treated as read-only afterward.
 
 ## Concurrency and Lifecycle
@@ -114,7 +119,7 @@ When endpoint metadata is used, the context must implement `routing.IHttpContext
 - Origin matching provides exact strings or a custom predicate; subdomain, port-range, and wildcard-pattern matching are not built in.
 - Dynamic policy reload and `Access-Control-Allow-Private-Network` are not provided.
 - There is no public helper for attaching endpoint metadata; upper layers such as MVC currently integrate `ICorsMetadata`.
-- A denied preflight is represented by 204 without CORS permission headers, not a distinct error status.
+- A denied preflight and a missing preflight policy are represented by 204 without CORS permission headers, not a distinct error status.
 - CORS does not replace authentication, authorization, CSRF protection, or server-side access control.
 
 ## Documentation
